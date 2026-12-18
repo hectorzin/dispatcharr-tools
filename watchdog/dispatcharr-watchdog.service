@@ -1,0 +1,14 @@
+[Unit]
+Description=Dispatcharr Watchdog - Detect orphaned stream reservations
+After=dispatcharr.service redis-server.service
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/opt/dispatcharr
+Environment=WATCHDOG_MODE=release
+ExecStart=/usr/bin/python3 /opt/dispatcharr-tools/watchdog/launcher.py
+TimeoutStartSec=25
+Nice=10
+CPUWeight=10
+UMask=0077

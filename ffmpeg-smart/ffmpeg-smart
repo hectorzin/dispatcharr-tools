@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+
+import os
+import re
+import sys
+import time
+import signal
+import selectors
+import subprocess
+from fractions import Fraction
+from pathlib import Path
+
+FFMPEG = "/usr/bin/ffmpeg"
+CONFIG = Path("/etc/ffmpeg-smart-resolutions.conf")
+
+children = []
+
+
+def log(message):
+    print(f"[SMART] {message}", file=sys.stderr, flush=True)
+
+
+def stop(signum, frame):
+    raise SystemExit(128 + signum)
+
+
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGINT, stop)
+
+
+def cleanup():
+    for process in reversed(children):
+        if process.poll() is None:
+            process.terminate()
+
+    for process in reversed(children):
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+def load_resolutions():
+    return {
+        line.split("#", 1)[0].strip()
+        for line in CONFIG.read_text().splitlines()
+        if line.split("#", 1)[0].strip()
+    }
+
+
+def video_info(line):
+    if not re.search(r"Stream #0:\d+.*Video:", line):
+        return None
+
+    match = re.search(
+        r"\b(\d{2,5})x(\d{2,5})\b",
+        line
+    )
+
+    if not match:
+        return None
+
+    width, height = map(int, match.groups())
+
+    sar_match = re.search(r"SAR (\d+):(\d+)", line)
+
+    sar = Fraction(1, 1)
+
+    if sar_match:
+        num, den = map(int, sar_match.groups())
+        if num > 0 and den > 0:
+            sar = Fraction(num, den)
+
+    return width, height, sar
+
+
+def build_filter(width, height, sar):
+    dar = Fraction(width, height) * sar
+
+    if abs(float(dar) - 16 / 9) < 0.005:
+        return "scale_cuda=1920:1080:format=nv12,setsar=1"
+
+    if dar > Fraction(16, 9):
+        target_w = 1920
+        target_h = max(4, int(1920 / dar) // 4 * 4)
+    else:
+        target_h = 1080
+        target_w = max(4, int(1080 * dar) // 4 * 4)
+
+    log(f"Preserving aspect ratio: {target_w}x{target_h} + padding")
+
+    return (
+        f"scale_cuda={target_w}:{target_h}:format=nv12,"
+        "hwdownload,format=nv12,"
+        "pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black,"
+        "setsar=1,hwupload_cuda"
+    )
+
+
+def main():
+    if len(sys.argv) < 2:
+        log("Missing stream URL")
+        return 2
+
+    url = sys.argv[1]
+    user_agent = " ".join(sys.argv[2:]) or "Mozilla/5.0"
+
+    allowed = load_resolutions()
+
+    upstream = [
+        FFMPEG,
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel", "info",
+        "-nostats",
+        "-fflags", "+genpts+discardcorrupt",
+    ]
+
+    if url.startswith(("http://", "https://")):
+        upstream += ["-user_agent", user_agent]
+
+    upstream += [
+        "-i", url,
+        "-map", "0:v:0",
+        "-map", "0:a?",
+        "-c", "copy",
+        "-f", "mpegts",
+        "pipe:1"
+    ]
+
+    source = subprocess.Popen(
+        upstream,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0
+    )
+
+    children.append(source)
+
+    selector = selectors.DefaultSelector()
+    selector.register(source.stderr, selectors.EVENT_READ)
+
+    pending = b""
+    detected = None
+    deadline = time.monotonic() + 7
+
+    while time.monotonic() < deadline:
+        events = selector.select(timeout=0.2)
+
+        for key, _ in events:
+            chunk = os.read(key.fd, 65536)
+
+            if not chunk:
+                selector.unregister(key.fileobj)
+                break
+
+            pending += chunk
+
+            while b"\n" in pending:
+                raw, pending = pending.split(b"\n", 1)
+                line = raw.decode("utf-8", errors="replace")
+
+                detected = video_info(line)
+
+                if detected:
+                    break
+
+        if detected or source.poll() is not None:
+            break
+
+    if source.poll() is not None:
+        log(f"Source exited: {source.returncode}")
+        return source.returncode or 1
+
+    cmd = [
+        FFMPEG,
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel", "info",
+        "-stats",
+        "-fflags", "+genpts+discardcorrupt",
+        "-probesize", "2000000",
+        "-analyzeduration", "2000000",
+    ]
+
+    convert = False
+
+    if detected:
+        width, height, sar = detected
+        resolution = f"{width}x{height}"
+        convert = resolution not in allowed
+
+        if convert:
+            log(f"{resolution} -> 1920x1080 NVIDIA")
+            cmd += [
+                "-hwaccel", "cuda",
+                "-hwaccel_output_format", "cuda"
+            ]
+        else:
+            log(f"{resolution} -> COPY")
+    else:
+        log("Unknown resolution -> COPY")
+
+    cmd += [
+        "-f", "mpegts",
+        "-i", "pipe:0",
+        "-map", "0:v:0",
+        "-map", "0:a?"
+    ]
+
+    if convert:
+        cmd += [
+            "-vf", build_filter(width, height, sar),
+            "-c:v", "h264_nvenc",
+            "-preset", "p4",
+            "-tune", "ll",
+            "-profile:v", "high",
+            "-level:v", "4.2",
+            "-g", "50",
+            "-forced-idr", "1",
+            "-bsf:v", "dump_extra=freq=keyframe",
+            "-rc", "vbr",
+            "-cq", "20",
+            "-b:v", "8M",
+            "-maxrate", "12M",
+            "-bufsize", "16M"
+        ]
+    else:
+        cmd += ["-c:v", "copy"]
+
+    cmd += [
+        "-c:a", "aac",
+        "-b:a", "384k",
+        "-mpegts_flags", "+resend_headers",
+        "-pat_period", "0.1",
+        "-f", "mpegts",
+        "pipe:1"
+    ]
+
+    output = subprocess.Popen(
+        cmd,
+        stdin=source.stdout
+    )
+
+    children.append(output)
+    source.stdout.close()
+
+    while output.poll() is None:
+        for key, _ in selector.select(timeout=0.25):
+            chunk = os.read(key.fd, 65536)
+
+            if not chunk:
+                selector.unregister(key.fileobj)
+
+    return output.returncode
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    finally:
+        cleanup()
